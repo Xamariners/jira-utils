@@ -35,7 +35,19 @@ Copy `config.example.json` to `config.json` and fill in your Jira details:
 - `page_size`: batch size when paging through Jira search results.
 - Store the file securely; it contains secrets.
 
-State is stored in `state/state.json` (configurable via `--state-file`). The CLI creates the folder automatically.
+The remaining fields are **optional** and only power the work-journal / Teams sync commands (`log`, `remind`, `journal`). They are ignored by the attachment commands, and old configs keep working unchanged:
+
+- `teams_webhook_url`: a Microsoft Teams **incoming webhook** URL (Teams *Workflows* "Post to a channel when a webhook request is received", or a legacy connector). Prompts and confirmations are posted as Adaptive Cards.
+- `board_id`: the Jira **Agile board** id whose active sprint new tasks are added to. Without it, created tasks stay in the backlog.
+- `journal_project_key`: project new tasks are created in (defaults to the first `project_keys` entry).
+- `journal_issue_type`: issue type for created tasks (default `Task`).
+- `assignee_account_id`: your Jira account id, so created tasks are assigned to you.
+- `in_progress_transition` / `done_transition`: workflow **transition names** to match when you log `--status in-progress` / `done` (defaults `In Progress` / `Done`).
+- `work_start_hour` / `work_end_hour`: working-hours window (24h, end exclusive — `9`/`17` means the last prompt slot is 16:00).
+- `working_days`: integer weekdays the reminders run on (`0` = Monday … `6` = Sunday; default Mon–Fri).
+- `reminder_interval_hours`: spacing between prompts in `remind --watch` (default `2`).
+
+State is stored in `state/state.json` (configurable via `--state-file`); the local work-journal trace is stored in `state/journal.json` (configurable via `--journal-file`). The CLI creates the folder automatically.
 
 ## Commands
 
@@ -120,6 +132,63 @@ Attachment list controls:
 - Use `p` to jump straight to the project picker, `t` for the issue-type picker, or `f` to revisit the filter overview without exiting the app. `q` (or `Esc`) still exits (double-press while deletions are running).
 
 The interactive mode requires `curses`, which ships with macOS/Linux Python builds. On Windows, use WSL or another environment that provides `curses`.
+
+## Work journal & Teams sync
+
+Keep a running trace of what you are doing without breaking flow. Summarize a task and the tool either creates a fresh task on your current sprint or updates an existing one, and Teams nudges you every couple of working hours so you do not forget to log it.
+
+### `log` — record what you are doing
+
+```bash
+# Start something new (creates a task on the active sprint, moves it to In Progress)
+jira-utils log "Investigate slow checkout endpoint" --status in-progress
+
+# Scope a task ahead of time (created, left in its initial To Do column)
+jira-utils log "Write migration for orders table" --status planned
+
+# Finish an existing task (adds a note + transitions it to Done)
+jira-utils log "Shipped the fix, verified in staging" --issue OPS-1234 --status done
+
+# Also post a confirmation Adaptive Card to Teams
+jira-utils log "Pairing on the cache bug" --status in-progress --notify
+```
+
+- Without `--issue`, a **new** issue is created in `journal_project_key` (or `--project`) and, when `board_id` is set, added to that board's **active sprint**. With `--issue KEY`, the existing issue gets a timestamped comment instead.
+- `--status` is one of `planned`, `in-progress`, `done`. `in-progress`/`done` transition the issue using the configured transition names; `planned` leaves it where it is.
+- The first line of your summary becomes the issue summary; any extra lines become the description.
+- Every `log` is appended to the local trace in `state/journal.json` (including a note if a transition was unavailable, so nothing is silently lost).
+
+### `remind` — get nudged in Teams
+
+```bash
+# Send one prompt now (only if it is currently working hours)
+jira-utils remind
+
+# Send regardless of the working-hours guard
+jira-utils remind --force
+
+# Stay running and prompt every 2 working hours (Ctrl+C to stop)
+jira-utils remind --watch --interval-hours 2
+```
+
+`remind` posts a "What are you working on right now?" Adaptive Card to `teams_webhook_url`. It self-guards to your `working_days` / `work_start_hour`–`work_end_hour`, so it will **not** ping you first thing in the morning, after hours, or at weekends.
+
+For an always-on cadence without keeping a process alive, schedule the one-shot form (the working-hours guard makes it safe to fire often):
+
+```cron
+# Every 2 hours; the command no-ops outside working hours
+0 */2 * * * cd /path/to/jira-utils && /path/to/.venv/bin/jira-utils remind
+```
+
+On Windows use Task Scheduler, or trigger `remind` from a recurring Power Automate flow.
+
+### `journal` — review your trace
+
+```bash
+jira-utils journal
+```
+
+Prints every logged entry (timestamp, status, issue key, whether it created the issue, summary, and any warning).
 
 ## Notes & Tips
 

@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+
+# Secrets — never commit a filled-in config
+config.json
+
+# Runtime state / local work-journal trace (keep the dir, drop the data)
+state/*.json

@@ -2,6 +2,8 @@
 
 Python CLI that inventories Jira issues for large/old attachments, lets you mark them for removal, and deletes them while tracking progress (`TODO → IN_PROGRESS → DONE/ERROR`). Falls back to scrubbing referencing comments when Jira refuses deletion.
 
+It also carries a **work-journal / Teams sync** feature (`log`, `remind`, `journal`): summarize what you are doing and it creates a task on the current sprint (or updates an existing one) and transitions it, while a Teams incoming-webhook prompt nudges you every couple of working hours. It reuses the Jira client + config but persists a separate `state/journal.json` trace so it never collides with attachment state.
+
 ## Tech stack
 
 - Python 3.9+ (`requires-python = ">=3.9"` in `pyproject.toml`)
@@ -14,11 +16,14 @@ Python CLI that inventories Jira issues for large/old attachments, lets you mark
 ## Project structure
 
 - `jira_utils/` — package; entry point is `jira_utils.cli:main`, exposed as `jira-utils` console script
-  - `cli.py` — argparse subcommands (`list`, `mark`, `process`, `status`, `interactive`) + ncurses UI
-  - `jira_client.py` — `requests.Session`-backed Jira API wrapper, raises `JiraAPIError`
-  - `config.py` — `JiraConfig` dataclass + `load_config(path)` JSON loader
+  - `cli.py` — argparse subcommands (`list`, `mark`, `process`, `status`, `interactive`, `log`, `remind`, `journal`) + ncurses UI + work-journal orchestration
+  - `jira_client.py` — `requests.Session`-backed Jira API wrapper, raises `JiraAPIError`; also exposes `text_to_adf` (plain text → Atlassian Document Format)
+  - `config.py` — `JiraConfig` dataclass + `load_config(path)` JSON loader (new journal/Teams fields are all optional)
   - `state.py` — `StateManager` persists `AttachmentState` records to `state/state.json`
+  - `journal.py` — `JournalStore` persists `JournalEntry` records to `state/journal.json`; `is_working_time` guard + `JOURNAL_STATUSES`
+  - `teams.py` — `TeamsNotifier` posts Adaptive Cards to a Teams incoming webhook, raises `TeamsError`
 - `tests/test_live_search.py` — single opt-in live test (calls real Jira)
+- `tests/test_journal.py` — offline unit tests for the journal/Teams helpers (run by default)
 - `state/` — runtime state directory (created on demand; `state.json` is gitignored data)
 - `config.example.json` — copy to `config.json` and fill in; contains secrets, never commit
 - `pyproject.toml` + `setup.py` — both ship; keep them in sync if you change deps/metadata
@@ -41,6 +46,9 @@ Python CLI that inventories Jira issues for large/old attachments, lets you mark
 - `jira-utils process [--retry-errors] [--limit N]` — delete queued items sequentially
 - `jira-utils status` — show every tracked attachment + last error
 - `jira-utils interactive ...` — ncurses picker with live status updates
+- `jira-utils log "<summary>" [--status planned|in-progress|done] [--issue KEY] [--project KEY] [--notify]` — create/update a sprint task + append to the journal trace
+- `jira-utils remind [--watch] [--interval-hours N] [--force]` — post a "what are you working on?" Adaptive Card to Teams, guarded to working hours
+- `jira-utils journal` — print the local work-journal trace
 
 ## Architecture (WHY)
 
@@ -79,9 +87,10 @@ EXAMPLE — keep / edit / delete:
 
 ## Testing
 
-- One test file: `tests/test_live_search.py`. It is marked `@pytest.mark.live` and **skips by default** unless `JIRA_LIVE_CONFIG` is set.
-- No unit tests, no mocking layer, no CI workflow. `<fill-in>` if adding offline coverage — `responses` or `requests-mock` would fit cleanly given the `requests.Session` abstraction.
-- Coverage gate: none.
+- `tests/test_live_search.py`: opt-in live test marked `@pytest.mark.live`, **skips by default** unless `JIRA_LIVE_CONFIG` is set.
+- `tests/test_journal.py`: offline unit tests for the journal/Teams helpers (pure functions + `JournalStore` via `tmp_path`), no network — these run on a plain `pytest`.
+- No mocking layer for the Jira HTTP calls yet; `responses` or `requests-mock` would fit cleanly given the `requests.Session` abstraction if you want to cover `JiraClient` offline.
+- Coverage gate: none. No CI workflow.
 
 ## Git workflow
 

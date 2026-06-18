@@ -4,5 +4,17 @@
   "api_token": "atlassian_api_token",
   "project_keys": ["OPS"],
   "verify_ssl": true,
-  "page_size": 50
+  "page_size": 50,
+
+  "teams_webhook_url": "https://prod-00.westeurope.logic.azure.com:443/workflows/...",
+  "board_id": 123,
+  "journal_project_key": "OPS",
+  "journal_issue_type": "Task",
+  "assignee_account_id": "5b10ac8d82e05b22cc7d4ef5",
+  "in_progress_transition": "In Progress",
+  "done_transition": "Done",
+  "work_start_hour": 9,
+  "work_end_hour": 17,
+  "working_days": [0, 1, 2, 3, 4],
+  "reminder_interval_hours": 2
 }

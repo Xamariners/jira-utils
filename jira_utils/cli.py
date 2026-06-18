@@ -4,7 +4,8 @@ import argparse
 import datetime as dt
 from dataclasses import dataclass
 import threading
-from typing import Callable, List, Optional, Sequence, Set
+import time
+from typing import Callable, List, Optional, Sequence, Set, Tuple
 
 try:
     import curses
@@ -13,7 +14,15 @@ except ImportError:  # pragma: no cover - platform without curses (e.g. Windows)
 
 from .config import JiraConfig, load_config
 from .jira_client import JiraAPIError, JiraClient
+from .journal import (
+    JOURNAL_STATUSES,
+    JournalEntry,
+    JournalStore,
+    is_working_time,
+    now_local,
+)
 from .state import AttachmentState, StateManager
+from .teams import TeamsError, TeamsNotifier
 
 
 @dataclass
@@ -49,8 +58,20 @@ class AttachmentRecord:
 def main() -> None:
     args = parse_args()
     config = load_config(args.config)
-    state_manager = StateManager(args.state_file)
 
+    if args.command == "log":
+        journal = JournalStore(args.journal_file)
+        with JiraClient(config) as client:
+            run_log(client, config, journal, args)
+        return
+    if args.command == "remind":
+        run_remind(config, args)
+        return
+    if args.command == "journal":
+        render_journal(JournalStore(args.journal_file))
+        return
+
+    state_manager = StateManager(args.state_file)
     if args.command == "list":
         with JiraClient(config) as client:
             records = collect_attachments(client, config, args)
@@ -79,6 +100,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default="config.json", help="Path to the config file.")
     parser.add_argument(
         "--state-file", default="state/state.json", help="Where to store attachment state."
+    )
+    parser.add_argument(
+        "--journal-file",
+        default="state/journal.json",
+        help="Where to store the local work-journal trace.",
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -146,6 +172,58 @@ def parse_args() -> argparse.Namespace:
         "interactive", help="Launch an interactive picker to review and delete attachments."
     )
     add_common_filters(interactive_parser)
+
+    log_parser = subparsers.add_parser(
+        "log",
+        help="Record what you are doing as a Jira sprint task (create or update).",
+    )
+    log_parser.add_argument(
+        "summary",
+        help="What you are doing. First line becomes the issue summary; the rest, the description.",
+    )
+    log_parser.add_argument(
+        "--status",
+        choices=JOURNAL_STATUSES,
+        default="in-progress",
+        help="Work status to record (planned leaves the issue in its initial column).",
+    )
+    log_parser.add_argument(
+        "--issue",
+        dest="issue_key",
+        help="Update this existing issue (comment + transition) instead of creating a new one.",
+    )
+    log_parser.add_argument(
+        "--project",
+        help="Project key for new issues (defaults to journal_project_key / first project key).",
+    )
+    log_parser.add_argument(
+        "--notify",
+        action="store_true",
+        help="Post a confirmation Adaptive Card to the configured Teams webhook.",
+    )
+
+    remind_parser = subparsers.add_parser(
+        "remind",
+        help="Send a 'what are you working on?' prompt to Teams during working hours.",
+    )
+    remind_parser.add_argument(
+        "--interval-hours",
+        type=float,
+        default=None,
+        help="Hours between prompts in --watch mode (defaults to config reminder_interval_hours).",
+    )
+    remind_parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Stay running and prompt every interval during working hours (Ctrl+C to stop).",
+    )
+    remind_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Send even outside configured working hours/days.",
+    )
+
+    subparsers.add_parser("journal", help="Show the local work-journal trace.")
 
     return parser.parse_args()
 
@@ -437,6 +515,220 @@ def flatten_comment(body: object) -> str:
     if isinstance(body, list):
         return " ".join(flatten_comment(item) for item in body)
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Work journal: log work to a Jira sprint task + Teams reminders
+# ---------------------------------------------------------------------------
+
+
+def run_log(
+    client: JiraClient,
+    config: JiraConfig,
+    journal: JournalStore,
+    args: argparse.Namespace,
+) -> None:
+    summary_line, description = split_summary(args.summary)
+    status = args.status
+
+    if args.issue_key:
+        issue_key = args.issue_key
+        client.add_comment(issue_key, f"[{status}] {args.summary}")
+        created = False
+        print(f"Updated {issue_key} with a '{status}' note.")
+    else:
+        project = args.project or config.default_journal_project
+        if not project:
+            raise SystemExit(
+                "No project to create the task in. Pass --project, set journal_project_key, "
+                "or add a project to project_keys in the config."
+            )
+        issue = client.create_issue(
+            project_key=project,
+            summary=summary_line,
+            issue_type=config.journal_issue_type,
+            description=description,
+            assignee_account_id=config.assignee_account_id,
+        )
+        issue_key = issue["key"]
+        created = True
+        print(f"Created {issue_key} in {project}.")
+        attach_to_active_sprint(client, config, issue_key)
+
+    transition_error = apply_status_transition(client, config, issue_key, status)
+
+    journal.append(
+        JournalEntry(
+            timestamp=now_local().isoformat(timespec="seconds"),
+            status=status,
+            summary=args.summary,
+            issue_key=issue_key,
+            created_issue=created,
+            error=transition_error,
+        )
+    )
+
+    issue_url = f"{config.normalized_base_url}/browse/{issue_key}"
+    print(f"  {issue_url}")
+    if args.notify:
+        notify_logged(config, args.summary, status, issue_key, issue_url)
+
+
+def split_summary(text: str) -> Tuple[str, Optional[str]]:
+    """Split free text into a Jira summary (first line, <=255 chars) and description."""
+    stripped = text.strip()
+    first_line, _, rest = stripped.partition("\n")
+    summary = first_line.strip()[:255] or stripped[:255]
+    description = stripped if rest.strip() else None
+    return summary, description
+
+
+def attach_to_active_sprint(
+    client: JiraClient, config: JiraConfig, issue_key: str
+) -> None:
+    if config.board_id is None:
+        print("  (no board_id configured — leaving the task in the backlog)")
+        return
+    try:
+        sprint = client.get_active_sprint(config.board_id)
+    except JiraAPIError as exc:
+        print(f"  Warning: could not read the active sprint: {exc}")
+        return
+    if not sprint:
+        print(f"  Warning: board {config.board_id} has no active sprint right now.")
+        return
+    try:
+        client.add_issue_to_sprint(sprint["id"], issue_key)
+        print(f"  Added to sprint '{sprint.get('name', sprint['id'])}'.")
+    except JiraAPIError as exc:
+        print(f"  Warning: could not add {issue_key} to the active sprint: {exc}")
+
+
+def apply_status_transition(
+    client: JiraClient, config: JiraConfig, issue_key: str, status: str
+) -> Optional[str]:
+    """Move the issue to the workflow status matching ``status``.
+
+    Returns an error string (also stored on the journal entry) when the
+    transition is unavailable, so the create/comment still counts as logged.
+    """
+    if status == "planned":
+        return None
+    target = config.in_progress_transition if status == "in-progress" else config.done_transition
+    try:
+        transitions = client.get_transitions(issue_key)
+    except JiraAPIError as exc:
+        message = f"Could not read transitions: {exc}"
+        print(f"  Warning: {message}")
+        return message
+
+    transition_id = find_transition_id(transitions, target)
+    if not transition_id:
+        available = ", ".join(t.get("name", "") for t in transitions) or "<none>"
+        message = f"No transition matching '{target}' (available: {available})"
+        print(f"  Warning: {message}")
+        return message
+
+    try:
+        client.transition_issue(issue_key, transition_id)
+        print(f"  Transitioned to '{target}'.")
+        return None
+    except JiraAPIError as exc:
+        message = f"Transition to '{target}' failed: {exc}"
+        print(f"  Warning: {message}")
+        return message
+
+
+def find_transition_id(transitions: Sequence[dict], target_name: str) -> Optional[str]:
+    target = target_name.strip().lower()
+    for transition in transitions:
+        if str(transition.get("name", "")).strip().lower() == target:
+            return transition.get("id")
+    return None
+
+
+def notify_logged(
+    config: JiraConfig, summary: str, status: str, issue_key: str, issue_url: str
+) -> None:
+    if not config.teams_webhook_url:
+        print("  Skipped Teams notification: no teams_webhook_url configured.")
+        return
+    try:
+        with TeamsNotifier(config.teams_webhook_url) as notifier:
+            notifier.send_logged(summary, status, issue_key, issue_url)
+        print("  Posted confirmation to Teams.")
+    except TeamsError as exc:
+        print(f"  Warning: Teams notification failed: {exc}")
+
+
+def reminder_instructions() -> str:
+    return (
+        'Reply by running:  jira-utils log "what you are doing" --status in-progress\n'
+        "Add --issue KEY to update an existing task, --status planned when scoping it, "
+        "or --status done when you finish."
+    )
+
+
+def run_remind(config: JiraConfig, args: argparse.Namespace) -> None:
+    if not config.teams_webhook_url:
+        raise SystemExit(
+            "No teams_webhook_url configured. Add a Teams incoming-webhook URL to the config."
+        )
+    interval = args.interval_hours or config.reminder_interval_hours
+    notifier = TeamsNotifier(config.teams_webhook_url)
+    try:
+        send_one_reminder(notifier, config, force=args.force)
+        if not args.watch:
+            return
+        print(
+            f"Watching: prompting every {interval}h during working hours. Press Ctrl+C to stop."
+        )
+        while True:
+            time.sleep(max(1.0, interval * 3600))
+            send_one_reminder(notifier, config, force=args.force)
+    except KeyboardInterrupt:
+        print("\nStopped reminders.")
+    finally:
+        notifier.close()
+
+
+def send_one_reminder(
+    notifier: TeamsNotifier, config: JiraConfig, force: bool
+) -> None:
+    now = now_local()
+    if not force and not is_working_time(now, config):
+        print(f"[{now.isoformat(timespec='minutes')}] Outside working hours — skipping prompt.")
+        return
+    try:
+        notifier.send_reminder(reminder_instructions())
+        print(f"[{now.isoformat(timespec='minutes')}] Sent reminder to Teams.")
+    except TeamsError as exc:
+        print(f"[{now.isoformat(timespec='minutes')}] Reminder failed: {exc}")
+
+
+def render_journal(journal: JournalStore) -> None:
+    entries = journal.list()
+    if not entries:
+        print("Journal is empty. Use 'jira-utils log' to record work.")
+        return
+    headers = ["When", "Status", "Issue", "New", "Summary", "Note"]
+    rows = [
+        [
+            entry.timestamp,
+            entry.status,
+            entry.issue_key,
+            "yes" if entry.created_issue else "no",
+            _one_line(entry.summary),
+            entry.error or "",
+        ]
+        for entry in entries
+    ]
+    print_table(headers, rows)
+
+
+def _one_line(text: str, width: int = 60) -> str:
+    collapsed = " ".join(text.split())
+    return collapsed if len(collapsed) <= width else collapsed[: width - 3] + "..."
 
 
 @dataclass

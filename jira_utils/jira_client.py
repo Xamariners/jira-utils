@@ -9,6 +9,24 @@ from requests import Response, Session
 from .config import JiraConfig
 
 
+def text_to_adf(text: str) -> dict:
+    """Wrap plain text in an Atlassian Document Format payload.
+
+    Jira Cloud's v3 REST API expects rich-text fields (description, comment body)
+    as ADF rather than raw strings. Each line becomes its own paragraph so multi-line
+    summaries keep their shape.
+    """
+    lines = text.split("\n") if text else [""]
+    content = [
+        {
+            "type": "paragraph",
+            "content": [{"type": "text", "text": line}] if line else [],
+        }
+        for line in lines
+    ]
+    return {"type": "doc", "version": 1, "content": content}
+
+
 class JiraAPIError(RuntimeError):
     def __init__(self, message: str, status_code: int, payload: Optional[dict] = None):
         super().__init__(message)
@@ -86,6 +104,64 @@ class JiraClient:
         response = self.session.delete(url, timeout=30)
         self._raise_for_status(
             response, f"Failed to delete comment {comment_id} on issue {issue_key}"
+        )
+
+    def get_active_sprint(self, board_id: int) -> Optional[dict]:
+        """Return the board's active sprint (Jira Agile API), or None if none is open."""
+        url = f"{self.base_url}/rest/agile/1.0/board/{board_id}/sprint"
+        response = self.session.get(url, params={"state": "active"}, timeout=30)
+        self._raise_for_status(response, f"Failed to read sprints for board {board_id}")
+        values = response.json().get("values") or []
+        return values[0] if values else None
+
+    def create_issue(
+        self,
+        project_key: str,
+        summary: str,
+        issue_type: str,
+        description: Optional[str] = None,
+        assignee_account_id: Optional[str] = None,
+    ) -> dict:
+        url = f"{self.base_url}/rest/api/3/issue"
+        fields: Dict[str, object] = {
+            "project": {"key": project_key},
+            "summary": summary,
+            "issuetype": {"name": issue_type},
+        }
+        if description:
+            fields["description"] = text_to_adf(description)
+        if assignee_account_id:
+            fields["assignee"] = {"accountId": assignee_account_id}
+        response = self.session.post(url, json={"fields": fields}, timeout=30)
+        self._raise_for_status(response, f"Failed to create issue in project {project_key}")
+        return response.json()
+
+    def add_issue_to_sprint(self, sprint_id: int, issue_key: str) -> None:
+        url = f"{self.base_url}/rest/agile/1.0/sprint/{sprint_id}/issue"
+        response = self.session.post(url, json={"issues": [issue_key]}, timeout=30)
+        self._raise_for_status(
+            response, f"Failed to add {issue_key} to sprint {sprint_id}"
+        )
+
+    def add_comment(self, issue_key: str, text: str) -> dict:
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}/comment"
+        response = self.session.post(url, json={"body": text_to_adf(text)}, timeout=30)
+        self._raise_for_status(response, f"Failed to add comment to issue {issue_key}")
+        return response.json()
+
+    def get_transitions(self, issue_key: str) -> List[dict]:
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}/transitions"
+        response = self.session.get(url, timeout=30)
+        self._raise_for_status(response, f"Failed to read transitions for issue {issue_key}")
+        return response.json().get("transitions", [])
+
+    def transition_issue(self, issue_key: str, transition_id: str) -> None:
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}/transitions"
+        response = self.session.post(
+            url, json={"transition": {"id": transition_id}}, timeout=30
+        )
+        self._raise_for_status(
+            response, f"Failed to transition issue {issue_key} (transition {transition_id})"
         )
 
     def close(self) -> None:
